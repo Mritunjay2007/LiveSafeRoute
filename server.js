@@ -1,46 +1,79 @@
-const express = require('express');
-const axios = require('axios');
-const cors = require('cors');
-require('dotenv').config();
+const express = require("express");
+const axios = require("axios");
+const bodyParser = require("body-parser");
+require("dotenv").config();
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+app.use(bodyParser.json());
 
-const ORS_API_KEY = process.env.ORS_API_KEY;
+// Stores latest user location in memory (key = userId)
+const userLocations = {};
 
-app.get('/health', (req, res) => res.json({ ok: true }));
+// Your ORS key
+const ORS_API_KEY = process.env.ORS_API_KEY || "bf35851af77043ed943c8aa51d882f6f";
 
-app.post('/getSafeRoute', async (req, res) => {
-    const { startLat, startLng, endLat, endLng } = req.body;
+// Endpoint to receive WhatsApp messages (location or text)
+app.post("/whatsapp", (req, res) => {
+    const { userId, latitude, longitude } = req.body;
+
+    if (latitude && longitude) {
+        // Save latest location
+        userLocations[userId] = { lat: latitude, lon: longitude };
+        return res.json({ ok: true, msg: "Location saved" });
+    }
+
+    res.json({ ok: false, msg: "No location in payload" });
+});
+
+// Endpoint for agent to get safe route
+app.post("/getSafeRoute", async (req, res) => {
     try {
-        const routeResp = await axios.post(
-            'https://api.openrouteservice.org/v2/directions/foot-walking/geojson',
+        const { userId, destLat, destLon } = req.body;
+
+        if (!userId || !destLat || !destLon) {
+            return res.status(400).json({ ok: false, msg: "Provide userId, destLat, destLon" });
+        }
+
+        const userLoc = userLocations[userId];
+        if (!userLoc) {
+            return res.status(400).json({ ok: false, msg: "No location available for user" });
+        }
+
+        const response = await axios.post(
+            "https://api.openrouteservice.org/v2/directions/foot-walking/geojson",
             {
                 coordinates: [
-                    [startLng, startLat],
-                    [endLng, endLat]
+                    [userLoc.lon, userLoc.lat],
+                    [destLon, destLat]
                 ],
                 instructions: true,
+                instructions_format: "text",
                 options: { avoid_features: ["ferries", "tollways"] }
             },
-            { headers: { Authorization: ORS_API_KEY } }
+            {
+                headers: {
+                    Authorization: ORS_API_KEY,
+                    "Content-Type": "application/json"
+                }
+            }
         );
 
-        const steps = routeResp.data.features[0].properties.segments[0].steps
-            .map(s => s.instruction)
-            .join("\n");
+        const feature = response.data.features[0];
+        const summary = feature.properties.summary;
+        const steps = feature.properties.segments[0].steps.map(s => s.instruction);
 
         res.json({
-            safeRoute: true,
-            distance_m: routeResp.data.features[0].properties.summary.distance,
-            duration_s: routeResp.data.features[0].properties.summary.duration,
+            ok: true,
+            distance_m: summary.distance,
+            duration_s: summary.duration,
             steps
         });
+
     } catch (err) {
         console.error(err.response?.data || err.message);
-        res.status(500).json({ error: "Route lookup failed" });
+        res.status(500).json({ ok: false, msg: "Route lookup failed" });
     }
 });
 
-app.listen(3000, () => console.log("Server running on port 3000"));
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`SafePath API running on port ${PORT}`));
